@@ -1821,7 +1821,7 @@ const OMFS_BANK = [{"id":"OMFS-0002","ref":"OMFS-U0005","topicCode":"T01","topic
           <div class="flex flex-wrap items-center gap-1.5">
             <span class="px-2 py-0.5 rounded-md bg-slate-900 text-teal-300 text-[10px] font-black font-mono">${esc(q.ref)}</span>
             <span class="px-2 py-0.5 rounded-md bg-slate-100 text-slate-600 text-[10px] font-bold">${esc(q.shortTopic)}</span>
-            ${statusBadgeHTML(q.status)}${q.provenance?`<span class="px-2 py-0.5 rounded-md ${q.provenance==='VERIFIED_PAST_PAPER'?'bg-emerald-600 border border-emerald-700 text-white':'bg-amber-50 border border-amber-200 text-amber-800'} text-[10px] font-black">${q.provenance==='VERIFIED_PAST_PAPER'?'✓ Verified Past Paper':esc(String(q.provenance).replace(/^BANK_SUPPLEMENT\s*—\s*/,'Bank Supplement — '))}</span>`:''}
+            ${statusBadgeHTML(q.status)}${q.provenance==='VERIFIED_PAST_PAPER'?`<span class="px-2 py-0.5 rounded-md bg-emerald-600 border border-emerald-700 text-white text-[10px] font-black">✓ Verified Past Paper</span>`:''}
           </div>
           <button type="button" class="study-save-btn px-2.5 py-1 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1 ${isSaved ? 'border-amber-300 bg-amber-50 text-amber-700' : 'border-slate-200 text-slate-500 hover:bg-slate-50'}">
             <i data-lucide="bookmark" class="w-3 h-3"></i> ${isSaved ? 'Saved' : 'Save'}
