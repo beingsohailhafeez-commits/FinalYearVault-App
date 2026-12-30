@@ -1,7 +1,7 @@
 /* Final Year Vault OSPE service worker — fast repeat loads, safe updates.
    HTML: network-first (new version wins, cache is offline fallback).
    Pictures + Learn data: cache-first with background refresh. */
-const CACHE='fyv-ospe-v20261230-1';
+const CACHE='fyv-ospe-v20261230-2';
 self.addEventListener('install',e=>{self.skipWaiting();});
 self.addEventListener('activate',e=>{e.waitUntil((async()=>{
   const keys=await caches.keys();
