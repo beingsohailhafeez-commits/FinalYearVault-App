@@ -101,6 +101,11 @@ img{max-width:100%}
 }
 </style></head>
 <body class="text-slate-900 min-h-screen flex flex-col antialiased">
+  <!-- Reload splash: covers login/app until session decision, so reload never flashes login. -->
+  <div id="fyv-splash" style="position:fixed;inset:0;z-index:200;background:#042b28;color:#fff8e7;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;font-family:Inter,system-ui,sans-serif;text-align:center;padding:24px">
+    <div style="font-size:28px;font-weight:900;letter-spacing:-.02em">The Final Year Vault</div>
+    <div style="font-size:13px;font-weight:700;opacity:.85">Loading your session…</div>
+  </div>
 
   <!-- ================= SUBSCRIBER LOGIN GATE ================= -->
   <div id="auth-gate" class="fixed inset-0 z-[90] flex items-center justify-center bg-gradient-to-br from-slate-950 via-slate-900 to-teal-950 p-4 overflow-y-auto">
@@ -4196,5 +4201,97 @@ const OMFS_BANK = [{"id":"OMFS-0002","ref":"OMFS-U0005","topicCode":"T01","topic
 })();
 </script>
 
+<script>
+/* ===== Server-login pilot (2026-12-31), behind flag only =====
+   Default OFF: normal link keeps existing login exactly.
+   Pilot: open app with ?auth=server (remembered on that device).
+   Rollback: open with ?auth=old. Splash hides login flash on reload for everyone. */
+(function(){
+  var WORKER='https://final-year-vault-auth.beingsohailhafeez.workers.dev';
+  var MODE='fyv_auth_mode', TOKEN='fyv_server_token', SROLL='fyv_server_roll', ROLE='fyv_server_role';
+  var LS_SESSION='omfs_vault_active_user_v1', LS_DEVICE='omfs_vault_device_id_v1';
+  function lsGet(k){try{var v=localStorage.getItem(k);return v?JSON.parse(v):null;}catch(e){return null;}}
+  function lsSet(k,v){try{localStorage.setItem(k,JSON.stringify(v));}catch(e){}}
+  function lsDel(k){try{localStorage.removeItem(k);}catch(e){}}
+  var q=new URLSearchParams(location.search).get('auth');
+  if(q==='server')lsSet(MODE,'server');
+  if(q==='old'){lsDel(MODE);lsDel(TOKEN);lsDel(SROLL);lsDel(ROLE);}
+  var serverMode=lsGet(MODE)==='server';
+  function hideSplash(){var s=document.getElementById('fyv-splash');if(s)s.remove();}
+  function deviceId(){var id=lsGet(LS_DEVICE);if(!id){id='dev_'+Math.random().toString(36).slice(2,10)+'_'+Date.now().toString(36);lsSet(LS_DEVICE,id);}return id;}
+  function api(path,opts){
+    opts=opts||{};opts.headers=Object.assign({'Content-Type':'application/json'},opts.headers||{});
+    var ctl=('AbortController' in window)?new AbortController():null;
+    if(ctl){opts.signal=ctl.signal;setTimeout(function(){ctl.abort();},12000);}
+    return fetch(WORKER+path,opts).then(function(r){return r.json().catch(function(){return{};}).then(function(j){return{status:r.status,body:j};});});
+  }
+  function clearServer(){lsDel(TOKEN);lsDel(SROLL);lsDel(ROLE);}
+
+  document.addEventListener('submit',function(e){
+    if(!serverMode||!e.target||e.target.id!=='auth-form')return;
+    e.preventDefault();e.stopPropagation();e.stopImmediatePropagation();
+    var roll=(document.getElementById('auth-roll').value||'').replace(/\s+/g,'').toUpperCase();
+    var pass=(document.getElementById('auth-pass').value||'').trim().toUpperCase();
+    var err=document.getElementById('auth-error'),btn=document.getElementById('auth-submit-btn');
+    err.classList.add('hidden');
+    if(!roll||!pass){err.textContent='Please enter both your Roll Number and Password.';err.classList.remove('hidden');return;}
+    btn.disabled=true;
+    api('/login',{method:'POST',body:JSON.stringify({roll:roll,password:pass,device_id:deviceId()})})
+    .then(function(res){
+      if(res.status!==200||!res.body.ok){
+        err.textContent=(res.body&&res.body.error)||'Invalid Roll Number or Password.';
+        err.classList.remove('hidden');return null;
+      }
+      lsSet(TOKEN,res.body.token);lsSet(SROLL,res.body.roll);lsSet(ROLE,res.body.role||'subscriber');
+      var existing=lsGet(LS_SESSION);
+      var name=(existing&&existing.roll===roll&&existing.name)?existing.name:roll;
+      var meta=(window.__syncMeta)?window.__syncMeta(roll,pass):Promise.resolve();
+      return Promise.resolve(meta).then(function(){return window.completeCloudSignIn(roll,name);});
+    })
+    .catch(function(){
+      clearServer();
+      err.textContent='Could not reach the login server. Check your internet connection and try again.';
+      err.classList.remove('hidden');
+    })
+    .finally(function(){btn.disabled=false;});
+  },true);
+
+  document.addEventListener('click',function(e){
+    if(!serverMode)return;
+    var t=e.target.closest?e.target.closest('#logout-btn'):null;
+    if(!t)return;
+    var token=lsGet(TOKEN);
+    if(token){api('/logout',{method:'POST',headers:{Authorization:'Bearer '+token}}).catch(function(){});}
+    clearServer();
+  },true);
+
+  document.addEventListener('DOMContentLoaded',function(){
+    if(!serverMode){hideSplash();return;}
+    var token=lsGet(TOKEN),sroll=lsGet(SROLL);
+    if(!token){hideSplash();return;}
+    api('/verify',{method:'POST',headers:{Authorization:'Bearer '+token}})
+    .then(function(res){
+      if(res.status===200&&res.body.ok){
+        lsSet(SROLL,res.body.roll);lsSet(ROLE,res.body.role||'subscriber');
+        var local=lsGet(LS_SESSION);
+        if(local&&local.roll===res.body.roll){hideSplash();return;}
+        if(!local&&window.completeCloudSignIn){
+          return window.completeCloudSignIn(res.body.roll,res.body.roll).then(hideSplash).catch(hideSplash);
+        }
+        hideSplash();return;
+      }
+      var local2=lsGet(LS_SESSION);
+      clearServer();
+      if(local2&&sroll&&local2.roll===sroll&&window.forceLocalSignOut){
+        window.forceLocalSignOut('Your session ended. Please sign in again.');
+      }
+      hideSplash();
+    })
+    .catch(function(){hideSplash(); /* offline: keep existing local session for study */});
+  });
+  /* Safety: never trap user behind splash if another script fails. */
+  setTimeout(hideSplash,15000);
+})();
+</script>
 </body>
 </html>
