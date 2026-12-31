@@ -1213,7 +1213,7 @@ function learnReveal(btn){
 }
 
 function stationBody(s,savedAnswers){
-  return labelPill(s)+'<h2 class="page">'+esc(displayTitle(s))+'</h2><p class="note">'+esc(s.topic)+' • '+s.marks+' marks • '+(s.label==='recall'?'Recall':'Practice')+(isVerifiedPast(s)?' • ✓ Verified Past Paper':'')+'</p>'+(isVerifiedPast(s)?'<p class="note">Source file: '+esc(s.source_file?s.source_file.split('; ').map(function(f){return f.split('/').pop()}).join('; '):'filename not recorded')+'</p>':'')+
+  return labelPill(s)+'<h2 class="page">'+esc(displayTitle(s))+'</h2><p class="note">'+esc(s.topic)+' • '+s.marks+' marks • '+(s.label==='recall'?'Recall':'Practice')+(isVerifiedPast(s)?' • ✓ Verified Past Paper':'')+'</p>'+(isVerifiedPast(s)&&s.source_file?'<p class="note">Source file: '+esc(s.source_file.split('; ').map(function(f){return f.split('/').pop()}).join('; '))+'</p>':'')+
   stemHTML(s)+learnHTML(s)+
   (s.imgs.length?'<div class="imgs">'+s.imgs.map((k,i)=>'<figure><img loading="lazy" decoding="async" alt="Station picture '+(i+1)+'" src="ospe-img/'+k+'.webp"><figcaption>'+(/panel|top|middle|bottom|upper|lower|left|right/i.test(stationQuestions(s).map(p=>p.q).join(' '))?'Picture — panels as labelled in the image':'Image '+(i+1))+'</figcaption></figure>').join('')+'</div>':'')+
   stationQuestions(s).map((p,i)=>'<div class="qcard"><div class="qhead"><div class="q" style="margin:0"><span class="qnum">Q'+(i+1)+'</span>'+esc(p.q)+'</div><span class="marks">['+(promptCap(p.q)?Math.min(p.points.length,promptCap(p.q)):p.points.length)+'] marks'+'</span></div><textarea id="ans'+i+'" style="margin-top:10px" placeholder="Write your answer to Q'+(i+1)+' here…">'+esc((savedAnswers||[])[i]||'')+'</textarea></div>').join('');
