@@ -4256,6 +4256,39 @@ const OMFS_BANK = [{"id":"OMFS-0002","ref":"OMFS-U0005","topicCode":"T01","topic
     })
     .catch(function(){/* offline: keep existing local session for study */});
   });
+
+  /* ===== Presence heartbeat for Sohail's private dashboard =====
+     Every 40s while signed in: roll (via session token), subject/screen,
+     device type, visible/hidden. No answers, no location. Failure is
+     silent — studying never breaks if presence is down. */
+  function deviceLabel(){
+    var ua=navigator.userAgent||'';
+    var os=/Android/i.test(ua)?'Android':/iPhone|iPad/i.test(ua)?'iPhone/iPad':/Windows/i.test(ua)?'Windows':/Mac/i.test(ua)?'Mac':'Device';
+    var br=/Edg\//.test(ua)?'Edge':/Chrome\//.test(ua)?'Chrome':/Safari\//.test(ua)?'Safari':/Firefox\//.test(ua)?'Firefox':'Browser';
+    return os+' · '+br;
+  }
+  function currentScreen(){
+    var views=['subjects','topics','study','setup','exam','results','tracker','saved'];
+    for(var i=0;i<views.length;i++){var el=document.getElementById('view-'+views[i]);
+      if(el&&!el.classList.contains('hidden'))return views[i];}
+    return 'app';
+  }
+  function currentSubjectLabel(){
+    var b=document.getElementById('subjects-dropdown-btn');
+    var t=b?(b.textContent||'').replace(/\s+/g,' ').trim():'';
+    return t.slice(0,40)||'—';
+  }
+  function heartbeat(){
+    var token=lsGet(TOKEN),local=lsGet(LS_SESSION);
+    if(!token||!local)return;
+    if(new URLSearchParams(location.search).get('demo')==='1')return;
+    api('/presence',{method:'POST',headers:{Authorization:'Bearer '+token},
+      body:JSON.stringify({subject:currentSubjectLabel(),screen:currentScreen(),
+        device_label:deviceLabel(),visibility:document.visibilityState})}).catch(function(){});
+  }
+  setInterval(heartbeat,40000);
+  document.addEventListener('visibilitychange',heartbeat);
+  setTimeout(heartbeat,3000);
   /* Safety: never trap user behind splash if another script fails. */
   setTimeout(hideSplash,15000);
 })();
