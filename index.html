@@ -598,7 +598,7 @@ img{max-width:100%}
               <i data-lucide="trending-up" class="w-3.5 h-3.5"></i> Performance Analytics
             </span>
             <h2 id="trk-heading" class="text-2xl sm:text-3xl font-black tracking-tight">Your OMFS Progress Tracker</h2>
-            <p id="trk-user-label" class="text-xs sm:text-sm text-slate-300 mt-1">Tracking progress across all 25 topics on this device.</p>
+            <p id="trk-user-label" class="text-xs sm:text-sm text-slate-300 mt-1">Tracking progress across all subjects on every device you sign in on.</p>
           </div>
           <button id="trk-weakest-btn" type="button" class="px-4 py-3 rounded-2xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs sm:text-sm font-black inline-flex items-center gap-2 shrink-0 transition-colors">
             <i data-lucide="target" class="w-4 h-4"></i>
@@ -794,9 +794,12 @@ const OMFS_BANK = [{"id":"OMFS-0002","ref":"OMFS-U0005","topicCode":"T01","topic
 
     const SESSIONS_COLLECTION = 'vault_sessions';
     const PROGRESS_COLLECTION = 'vault_progress';
-    const CHAPTER_RESET_MS = 5 * 60 * 1000; // 5 minutes
-    let chapterViewState = {}; // { [subject:topicCode]: { picks: { qid: idx }, lastLeftAt: ms|null } }
+    let chapterViewState = {}; // { [subject:topicCode]: { picks, pickAt, redoAt, updatedAt } }
+    let progressMeta = { solvedAt: {}, savedAt: {}, histClearAt: 0 };
     let _progressSyncTimer = null;
+    let _progressLoadingFor = null;
+    let _progressLoadedFor = null;
+    let _lastProgressRefreshAt = 0;
     let _cloudSyncStatus = 'local'; // 'local' | 'syncing' | 'synced' | 'error'
     let fbDb = null;
     let sessionUnsub = null;
@@ -967,11 +970,48 @@ const OMFS_BANK = [{"id":"OMFS-0002","ref":"OMFS-U0005","topicCode":"T01","topic
       lbl.textContent = `Signed in as ${currentUser.name} (${currentUser.roll}) • ${statusText}.`;
     }
 
+    function ensureProgressMeta() {
+      if (!progressMeta || typeof progressMeta !== 'object') progressMeta = {};
+      if (!progressMeta.solvedAt || typeof progressMeta.solvedAt !== 'object') progressMeta.solvedAt = {};
+      if (!progressMeta.savedAt || typeof progressMeta.savedAt !== 'object') progressMeta.savedAt = {};
+      if (!Number(progressMeta.histClearAt)) progressMeta.histClearAt = 0;
+      return progressMeta;
+    }
+    function persistProgressLocal() {
+      ensureProgressMeta();
+      writeLS(userKey('solved'), solvedMap || {});
+      writeLS(userKey('saved'), Array.isArray(savedIds) ? savedIds : []);
+      writeLS(userKey('hist'), Array.isArray(historyLog) ? historyLog.slice(0, 50) : []);
+      writeLS(userKey('chapter_ui'), chapterViewState || {});
+      writeLS(userKey('progress_meta'), progressMeta);
+    }
+    function readOspeProgressLocal() {
+      try { const v = JSON.parse(localStorage.getItem('fyv-ospe-progress') || '{}'); return (v && typeof v === 'object' && !Array.isArray(v)) ? v : {}; } catch { return {}; }
+    }
+    function stripOspeProgress(src) {
+      const out = {};
+      Object.entries(src || {}).forEach(([id, v]) => {
+        if (!v || typeof v !== 'object') return;
+        out[id] = { score: Number(v.score) || 0, max: Number(v.max) || 0, at: v.at || null };
+      });
+      return out;
+    }
+    function recordSolvedPick(qid, pickedIdx) {
+      solvedMap[qid] = pickedIdx;
+      ensureProgressMeta().solvedAt[qid] = Date.now();
+      persistProgressLocal();
+      syncProgressToCloud();
+    }
+    window.__recordSolvedPick = recordSolvedPick;
+
     function loadUserData() {
       solvedMap = readLS(userKey('solved'), {}) || {};
       savedIds = Array.isArray(readLS(userKey('saved'), [])) ? readLS(userKey('saved'), []) : [];
       historyLog = Array.isArray(readLS(userKey('hist'), [])) ? readLS(userKey('hist'), []) : [];
       chapterViewState = readLS(userKey('chapter_ui'), {}) || {};
+      progressMeta = readLS(userKey('progress_meta'), { solvedAt: {}, savedAt: {}, histClearAt: 0 }) || {};
+      ensureProgressMeta();
+      if (_progressLoadedFor !== (currentUser && currentUser.roll)) _progressLoadedFor = null;
       updateSyncLabel();
       if ($('setup-name') && currentUser && !$('setup-name').value) $('setup-name').value = currentUser.name;
       if ($('setup-roll') && currentUser && !$('setup-roll').value) $('setup-roll').value = currentUser.roll;
@@ -990,9 +1030,10 @@ const OMFS_BANK = [{"id":"OMFS-0002","ref":"OMFS-U0005","topicCode":"T01","topic
       if (!chapterViewState[key] || typeof chapterViewState[key] !== 'object') {
         chapterViewState[key] = { picks: {}, lastLeftAt: null };
       }
-      if (!chapterViewState[key].picks || typeof chapterViewState[key].picks !== 'object') {
-        chapterViewState[key].picks = {};
-      }
+      if (!chapterViewState[key].picks || typeof chapterViewState[key].picks !== 'object') chapterViewState[key].picks = {};
+      if (!chapterViewState[key].pickAt || typeof chapterViewState[key].pickAt !== 'object') chapterViewState[key].pickAt = {};
+      if (!Number(chapterViewState[key].redoAt)) chapterViewState[key].redoAt = 0;
+      if (!Number(chapterViewState[key].updatedAt)) chapterViewState[key].updatedAt = 0;
       return chapterViewState[key];
     }
 
@@ -1000,121 +1041,231 @@ const OMFS_BANK = [{"id":"OMFS-0002","ref":"OMFS-U0005","topicCode":"T01","topic
       if (!currentStudyTopic) return;
       const studyEl = $('view-study');
       if (!studyEl || studyEl.classList.contains('hidden')) return;
-      const entry = ensureChapterEntry(currentStudyTopic);
-      entry.lastLeftAt = Date.now();
+      // Selected options stay until the student taps Redo Chapter.
       saveChapterViewState();
     }
 
     function applyChapterExpiry(code) {
+      // No time-based reset: picks persist; only Redo Chapter clears them.
       const entry = ensureChapterEntry(code);
-      if (entry.lastLeftAt && (Date.now() - entry.lastLeftAt) > CHAPTER_RESET_MS) {
-        entry.picks = {};
-        entry.lastLeftAt = null;
-        saveChapterViewState();
-        return true;
-      }
       entry.lastLeftAt = null;
       saveChapterViewState();
       return false;
     }
 
+    function progressPayload() {
+      ensureProgressMeta();
+      return {
+        schemaVersion: 2,
+        solvedMap: solvedMap || {},
+        savedIds: Array.isArray(savedIds) ? savedIds : [],
+        historyLog: Array.isArray(historyLog) ? historyLog.slice(0, 50) : [],
+        chapterViewState: chapterViewState || {},
+        progressMeta,
+        ospeProgress: stripOspeProgress(readOspeProgressLocal()),
+        updatedAtMs: Date.now(),
+        updatedByDevice: getDeviceId()
+      };
+    }
+
     function syncProgressToCloud(immediate = false) {
       if (!currentUser || !currentUser.roll) return;
+      const roll = currentUser.roll;
+      // Never overwrite cloud with a partial local copy before the login merge finishes.
+      if (_progressLoadingFor === roll) {
+        clearTimeout(_progressSyncTimer);
+        _progressSyncTimer = setTimeout(() => syncProgressToCloud(true), 700);
+        return;
+      }
+      const payload = progressPayload();
       const run = async () => {
+        if (!currentUser || currentUser.roll !== roll) return;
         const db = initFirebase();
-        if (!db) return;
+        if (!db) { _cloudSyncStatus = 'error'; updateSyncLabel(); return; }
         _cloudSyncStatus = 'syncing';
         updateSyncLabel();
         try {
-          await db.collection(PROGRESS_COLLECTION).doc(currentUser.roll).set({
-            solvedMap: solvedMap || {},
-            savedIds: Array.isArray(savedIds) ? savedIds : [],
-            historyLog: Array.isArray(historyLog) ? historyLog.slice(0, 50) : [],
-            updatedAtMs: Date.now(),
+          await db.collection(PROGRESS_COLLECTION).doc(roll).set({
+            ...payload,
             updatedAt: window.firebase.firestore.FieldValue.serverTimestamp()
           }, { merge: true });
-          _cloudSyncStatus = 'synced';
-          updateSyncLabel();
+          if (currentUser && currentUser.roll === roll) {
+            _cloudSyncStatus = 'synced';
+            updateSyncLabel();
+          }
         } catch (err) {
-          _cloudSyncStatus = 'error';
-          updateSyncLabel();
+          if (currentUser && currentUser.roll === roll) {
+            _cloudSyncStatus = 'error';
+            updateSyncLabel();
+          }
         }
       };
       clearTimeout(_progressSyncTimer);
       if (immediate) run();
       else _progressSyncTimer = setTimeout(run, 600);
     }
+    window.syncProgressToCloud = syncProgressToCloud;
+
+    function mergeProgressData(local, cloud) {
+      const L = local || {}, C = cloud || {};
+      const lMeta = L.progressMeta || {}, cMeta = C.progressMeta || {};
+      const solvedAt = { ...(cMeta.solvedAt || {}) };
+      const mergedSolved = {};
+      const solvedIds = new Set([...Object.keys(C.solvedMap || {}), ...Object.keys(L.solvedMap || {})]);
+      solvedIds.forEach((id) => {
+        const lt = Number((lMeta.solvedAt || {})[id]) || 0;
+        const ct = Number((cMeta.solvedAt || {})[id]) || 0;
+        const localHas = Object.prototype.hasOwnProperty.call(L.solvedMap || {}, id);
+        const cloudHas = Object.prototype.hasOwnProperty.call(C.solvedMap || {}, id);
+        // Latest answer wins; legacy rows without timestamps keep the old cloud-wins behaviour.
+        if (localHas && (!cloudHas || lt > ct)) mergedSolved[id] = L.solvedMap[id];
+        else if (cloudHas) mergedSolved[id] = C.solvedMap[id];
+        const t = Math.max(lt, ct);
+        if (t) solvedAt[id] = t;
+      });
+
+      const savedAt = {};
+      const savedSet = new Set();
+      const savedIdsAll = new Set([
+        ...(Array.isArray(C.savedIds) ? C.savedIds : []),
+        ...(Array.isArray(L.savedIds) ? L.savedIds : []),
+        ...Object.keys(cMeta.savedAt || {}), ...Object.keys(lMeta.savedAt || {})
+      ]);
+      savedIdsAll.forEach((id) => {
+        const le = (lMeta.savedAt || {})[id], ce = (cMeta.savedAt || {})[id];
+        const lt = Number(le && le.t) || 0, ct = Number(ce && ce.t) || 0;
+        let on;
+        if (lt || ct) on = lt >= ct ? !!(le && le.on) : !!(ce && ce.on);
+        else on = (Array.isArray(C.savedIds) && C.savedIds.includes(id)) || (Array.isArray(L.savedIds) && L.savedIds.includes(id));
+        if (on) savedSet.add(id);
+        const t = Math.max(lt, ct);
+        if (t) savedAt[id] = { t, on };
+      });
+
+      const histClearAt = Math.max(Number(lMeta.histClearAt) || 0, Number(cMeta.histClearAt) || 0);
+      const seenHist = new Set(), mergedHist = [];
+      [...(Array.isArray(C.historyLog) ? C.historyLog : []), ...(Array.isArray(L.historyLog) ? L.historyLog : [])]
+        .filter((h) => h && (!histClearAt || Number(h.ts) > histClearAt))
+        .sort((a, b) => (Number(b.ts) || 0) - (Number(a.ts) || 0))
+        .forEach((h) => {
+          const sig = h.ts ? `ts:${h.ts}:${h.name}` : `${h.name}|${h.score}|${h.time}|${h.date}`;
+          if (!seenHist.has(sig)) { seenHist.add(sig); mergedHist.push(h); }
+        });
+
+      const mergedChapters = {};
+      const chapterKeys = new Set([...Object.keys(C.chapterViewState || {}), ...Object.keys(L.chapterViewState || {})]);
+      chapterKeys.forEach((key) => {
+        const le = (L.chapterViewState || {})[key] || {}, ce = (C.chapterViewState || {})[key] || {};
+        const redoAt = Math.max(Number(le.redoAt) || 0, Number(ce.redoAt) || 0);
+        const picks = {}, pickAt = {};
+        const qids = new Set([...Object.keys(ce.picks || {}), ...Object.keys(le.picks || {})]);
+        qids.forEach((qid) => {
+          const lt = Number((le.pickAt || {})[qid]) || 0;
+          const ct = Number((ce.pickAt || {})[qid]) || 0;
+          const localHas = Object.prototype.hasOwnProperty.call(le.picks || {}, qid);
+          const cloudHas = Object.prototype.hasOwnProperty.call(ce.picks || {}, qid);
+          const t = Math.max(lt, ct);
+          // A Redo on any device clears older picks everywhere; newer picks survive.
+          if (redoAt && t && t <= redoAt) return;
+          if (redoAt && !t) return;
+          if (localHas && (!cloudHas || lt > ct)) picks[qid] = le.picks[qid];
+          else if (cloudHas) picks[qid] = ce.picks[qid];
+          if (t) pickAt[qid] = t;
+        });
+        mergedChapters[key] = {
+          picks, pickAt, redoAt,
+          lastLeftAt: null,
+          updatedAt: Math.max(Number(le.updatedAt) || 0, Number(ce.updatedAt) || 0, redoAt)
+        };
+      });
+
+      const mergedOspe = {};
+      const ospeIds = new Set([...Object.keys(C.ospeProgress || {}), ...Object.keys(L.ospeProgress || {})]);
+      ospeIds.forEach((id) => {
+        const lv = (L.ospeProgress || {})[id], cv = (C.ospeProgress || {})[id];
+        const lt = Date.parse(lv && lv.at) || 0, ct = Date.parse(cv && cv.at) || 0;
+        const winner = (lv && (!cv || lt >= ct)) ? lv : cv;
+        if (winner) mergedOspe[id] = { score: Number(winner.score) || 0, max: Number(winner.max) || 0, at: winner.at || null };
+      });
+
+      return {
+        solvedMap: mergedSolved,
+        savedIds: Array.from(savedSet),
+        historyLog: mergedHist.slice(0, 50),
+        chapterViewState: mergedChapters,
+        progressMeta: { solvedAt, savedAt, histClearAt },
+        ospeProgress: mergedOspe
+      };
+    }
 
     async function loadProgressFromCloud() {
       if (!currentUser || !currentUser.roll) return;
+      const roll = currentUser.roll;
+      if (_progressLoadingFor === roll) return;
       const db = initFirebase();
-      if (!db) return;
+      if (!db) { _cloudSyncStatus = 'error'; updateSyncLabel(); return; }
+      _progressLoadingFor = roll;
+      _lastProgressRefreshAt = Date.now();
       _cloudSyncStatus = 'syncing';
       updateSyncLabel();
       try {
-        const ref = db.collection(PROGRESS_COLLECTION).doc(currentUser.roll);
-        const snap = await ref.get();
-        const localSolved = (solvedMap && typeof solvedMap === 'object') ? { ...solvedMap } : {};
-        const localSaved = Array.isArray(savedIds) ? [...savedIds] : [];
-        const localHist = Array.isArray(historyLog) ? [...historyLog] : [];
-        if (snap.exists) {
-          const data = snap.data() || {};
-          const cloudSolved = (data.solvedMap && typeof data.solvedMap === 'object') ? data.solvedMap : {};
-          const cloudSaved = Array.isArray(data.savedIds) ? data.savedIds : [];
-          const cloudHist = Array.isArray(data.historyLog) ? data.historyLog : [];
-
-          // Merge so a new device inherits full cloud progress while preserving any extra offline solves
-          const mergedSolved = { ...localSolved, ...cloudSolved };
-          const mergedSaved = Array.from(new Set([...cloudSaved, ...localSaved]));
-          const seenHist = new Set();
-          const mergedHist = [];
-          [...cloudHist, ...localHist].forEach((h) => {
-            if (!h) return;
-            const sig = `${h.name}|${h.score}|${h.time}|${h.date}`;
-            if (!seenHist.has(sig)) {
-              seenHist.add(sig);
-              mergedHist.push(h);
-            }
-          });
-          solvedMap = mergedSolved;
-          savedIds = mergedSaved;
-          historyLog = mergedHist.slice(0, 50);
-
-          writeLS(userKey('solved'), solvedMap);
-          writeLS(userKey('saved'), savedIds);
-          writeLS(userKey('hist'), historyLog);
-
-          const hasLocalDiff =
-            Object.keys(mergedSolved).length > Object.keys(cloudSolved).length ||
-            mergedSaved.length > cloudSaved.length ||
-            mergedHist.length > cloudHist.length;
-          if (hasLocalDiff) {
-            syncProgressToCloud(true);
-          } else {
-            _cloudSyncStatus = 'synced';
-            updateSyncLabel();
-          }
-        } else {
-          // First time syncing this roll number to cloud — upload existing local progress if any
-          const hasLocal = Object.keys(localSolved).length > 0 || localSaved.length > 0 || localHist.length > 0;
-          if (hasLocal) {
-            syncProgressToCloud(true);
-          } else {
-            _cloudSyncStatus = 'synced';
-            updateSyncLabel();
-          }
-        }
+        const snap = await db.collection(PROGRESS_COLLECTION).doc(roll).get();
+        if (!currentUser || currentUser.roll !== roll) return;
+        const local = {
+          solvedMap: { ...(solvedMap || {}) },
+          savedIds: [...(savedIds || [])],
+          historyLog: [...(historyLog || [])],
+          chapterViewState: JSON.parse(JSON.stringify(chapterViewState || {})),
+          progressMeta: JSON.parse(JSON.stringify(ensureProgressMeta())),
+          ospeProgress: stripOspeProgress(readOspeProgressLocal())
+        };
+        const cloud = snap.exists ? (snap.data() || {}) : {};
+        const merged = mergeProgressData(local, cloud);
+        solvedMap = merged.solvedMap;
+        savedIds = merged.savedIds;
+        historyLog = merged.historyLog;
+        chapterViewState = merged.chapterViewState;
+        progressMeta = merged.progressMeta;
+        persistProgressLocal();
+        // Restore OSPE tracker scores locally, preserving any written answers already on this device.
+        const localOspeFull = readOspeProgressLocal();
+        const restoredOspe = { ...localOspeFull };
+        Object.entries(merged.ospeProgress).forEach(([id, v]) => {
+          const existing = restoredOspe[id] || {};
+          const existingAt = Date.parse(existing.at) || 0;
+          const mergedAt = Date.parse(v.at) || 0;
+          restoredOspe[id] = mergedAt >= existingAt ? { ...existing, ...v } : existing;
+        });
+        try { localStorage.setItem('fyv-ospe-progress', JSON.stringify(restoredOspe)); } catch {}
+        _progressLoadedFor = roll;
+        _progressLoadingFor = null;
+        const cloudComparable = {
+          solvedMap: cloud.solvedMap || {}, savedIds: cloud.savedIds || [],
+          historyLog: cloud.historyLog || [], chapterViewState: cloud.chapterViewState || {},
+          progressMeta: cloud.progressMeta || {}, ospeProgress: cloud.ospeProgress || {}
+        };
+        if (!snap.exists || JSON.stringify(merged) !== JSON.stringify(cloudComparable)) syncProgressToCloud(true);
+        else { _cloudSyncStatus = 'synced'; updateSyncLabel(); }
         renderStats();
         renderSubjectsHub();
         renderTopicsHub();
         renderSetupTopics();
+        if ($('view-study') && !$('view-study').classList.contains('hidden') && currentStudyTopic) renderStudyList();
         if ($('view-tracker') && !$('view-tracker').classList.contains('hidden')) renderTrackerView();
         if ($('view-saved') && !$('view-saved').classList.contains('hidden')) renderSavedView();
       } catch (err) {
-        _cloudSyncStatus = 'error';
-        updateSyncLabel();
+        _progressLoadingFor = null;
+        if (currentUser && currentUser.roll === roll) {
+          _cloudSyncStatus = 'error';
+          updateSyncLabel();
+        }
       }
     }
+    window.loadProgressFromCloud = loadProgressFromCloud;
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && currentUser && currentUser.roll && !(exam && exam.active) &&
+          Date.now() - _lastProgressRefreshAt > 30000) loadProgressFromCloud();
+    });
 
     function applyAuthUI() {
       const gate = $('auth-gate');
@@ -1422,7 +1573,8 @@ const OMFS_BANK = [{"id":"OMFS-0002","ref":"OMFS-U0005","topicCode":"T01","topic
       const idx = savedIds.indexOf(qid);
       if (idx === -1) { savedIds.push(qid); toast('Saved for revision.'); }
       else { savedIds.splice(idx, 1); toast('Removed from saved.'); }
-      writeLS(userKey('saved'), savedIds);
+      ensureProgressMeta().savedAt[qid] = { t: Date.now(), on: idx === -1 };
+      persistProgressLocal();
       $('nav-saved-count').textContent = savedIds.length;
       syncProgressToCloud();
     }
@@ -1840,15 +1992,18 @@ const OMFS_BANK = [{"id":"OMFS-0002","ref":"OMFS-U0005","topicCode":"T01","topic
       card.querySelectorAll('.study-opt').forEach((btn) => {
         btn.addEventListener('click', () => {
           const pickedIdx = Number(btn.dataset.oi);
+          const pickedAt = Date.now();
           solvedMap[q.id] = pickedIdx;
-          writeLS(userKey('solved'), solvedMap);
-          syncProgressToCloud();
+          ensureProgressMeta().solvedAt[q.id] = pickedAt;
           if (useChapterTicks && currentStudyTopic) {
             const entry = ensureChapterEntry(currentStudyTopic);
             entry.picks[q.id] = pickedIdx;
+            entry.pickAt[q.id] = pickedAt;
+            entry.updatedAt = pickedAt;
             entry.lastLeftAt = null;
-            saveChapterViewState();
           }
+          persistProgressLocal();
+          syncProgressToCloud();
           renderStats();
           const newCard = createStudyCard(q, true, useChapterTicks);
           card.replaceWith(newCard);
@@ -1874,7 +2029,7 @@ const OMFS_BANK = [{"id":"OMFS-0002","ref":"OMFS-U0005","topicCode":"T01","topic
       if (currentStudyTopic && currentStudyTopic !== code) markChapterLeft();
       currentStudyTopic = code;
       revealAllInStudy = false;
-      const wasReset = applyChapterExpiry(code);
+      applyChapterExpiry(code);
       const topics = getTopicsList();
       const t = topics.find((x) => x.code === code);
       if (!t) return;
@@ -1884,7 +2039,6 @@ const OMFS_BANK = [{"id":"OMFS-0002","ref":"OMFS-U0005","topicCode":"T01","topic
       if (window.__renderStudyMeta) window.__renderStudyMeta(code);
       renderStudyList();
       switchView('study');
-      if (wasReset) toast('Options reset after 5+ min away. Your saved progress is intact.');
     }
 
     function renderStudyList() {
@@ -2072,6 +2226,7 @@ const OMFS_BANK = [{"id":"OMFS-0002","ref":"OMFS-U0005","topicCode":"T01","topic
         const picked = exam.answers[q.id];
         if (picked !== undefined) {
           solvedMap[q.id] = picked;
+          ensureProgressMeta().solvedAt[q.id] = Date.now();
           if (picked === q.answer) {
             correct += 1;
             topicStats[q.shortTopic].right += 1;
@@ -2106,9 +2261,9 @@ const OMFS_BANK = [{"id":"OMFS-0002","ref":"OMFS-U0005","topicCode":"T01","topic
       });
 
       // Log history
-      historyLog.unshift({ name: exam.name + (exam.roll ? ` (${exam.roll})` : ''), score: `${correct}/${total} (${pct}%)`, time: elapsedStr, date: dateStr });
+      historyLog.unshift({ name: exam.name + (exam.roll ? ` (${exam.roll})` : ''), score: `${correct}/${total} (${pct}%)`, time: elapsedStr, date: dateStr, ts: Date.now() });
       if (historyLog.length > 50) historyLog = historyLog.slice(0, 50);
-      writeLS(userKey('hist'), historyLog);
+      persistProgressLocal();
       syncProgressToCloud(true);
 
       exam.lastSummaryText = [
@@ -2380,8 +2535,12 @@ const OMFS_BANK = [{"id":"OMFS-0002","ref":"OMFS-U0005","topicCode":"T01","topic
           if (!currentStudyTopic) return;
           const entry = ensureChapterEntry(currentStudyTopic);
           entry.picks = {};
+          entry.pickAt = {};
+          entry.redoAt = Date.now();
+          entry.updatedAt = entry.redoAt;
           entry.lastLeftAt = null;
-          saveChapterViewState();
+          persistProgressLocal();
+          syncProgressToCloud(true);
           revealAllInStudy = false;
           $('study-reveal-all-btn').querySelector('span').textContent = 'Show All Explanations';
           renderStudyList();
@@ -2462,12 +2621,7 @@ const OMFS_BANK = [{"id":"OMFS-0002","ref":"OMFS-U0005","topicCode":"T01","topic
           triggerLock();
           markChapterLeft();
         } else if (currentStudyTopic && $('view-study') && !$('view-study').classList.contains('hidden')) {
-          if (applyChapterExpiry(currentStudyTopic)) {
-            revealAllInStudy = false;
-            $('study-reveal-all-btn').querySelector('span').textContent = 'Show All Explanations';
-            renderStudyList();
-            toast('Options reset after 5+ min away. Your saved progress is intact.');
-          }
+          applyChapterExpiry(currentStudyTopic);
         }
       });
       window.addEventListener('beforeunload', () => { markChapterLeft(); });
@@ -2502,7 +2656,7 @@ const OMFS_BANK = [{"id":"OMFS-0002","ref":"OMFS-U0005","topicCode":"T01","topic
         const csv = ['Student,Score,Time,Date', ...historyLog.map((h) => [h.name, h.score, h.time, h.date].map((v) => `"${String(v).replace(/"/g,'""')}"`).join(','))].join('\n');
         const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = 'omfs_mock_history.csv'; a.click();
       });
-      $('clear-history-btn').addEventListener('click', () => { historyLog = []; writeLS(userKey('hist'), historyLog); syncProgressToCloud(true); renderSavedView(); toast('History cleared.'); });
+      $('clear-history-btn').addEventListener('click', () => { historyLog = []; ensureProgressMeta().histClearAt = Date.now(); persistProgressLocal(); syncProgressToCloud(true); renderSavedView(); toast('History cleared.'); });
 
       // Keyboard shortcuts in active exam
       document.addEventListener('keydown', (e) => {
@@ -2824,7 +2978,7 @@ const OMFS_BANK = [{"id":"OMFS-0002","ref":"OMFS-U0005","topicCode":"T01","topic
       d.querySelectorAll('.enh-opt').forEach(function(btn){
         btn.addEventListener('click',function(){
           var q=wrong[Number(btn.dataset.qi)],oi=Number(btn.dataset.oi);
-          try{solvedMap[q.id]=oi;writeLS(userKey('solved'),solvedMap);if(typeof syncProgressToCloud==='function')syncProgressToCloud();}catch(e){}
+          try{if(window.__recordSolvedPick)window.__recordSolvedPick(q.id,oi);else{solvedMap[q.id]=oi;writeLS(userKey('solved'),solvedMap);}}catch(e){}
           var card=btn.closest('[data-enh-q]');
           card.querySelectorAll('.enh-opt').forEach(function(b){var i=Number(b.dataset.oi);b.classList.toggle('right',i===q.answer);b.classList.toggle('wrong',i===oi&&i!==q.answer);});
           var exp=card.querySelector('.enh-exp');if(exp)exp.classList.remove('hidden');
